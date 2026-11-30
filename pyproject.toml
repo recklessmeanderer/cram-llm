@@ -1,0 +1,47 @@
+[project]
+name = "cram-llm"
+version = "0.1.0"
+description = "From-scratch CRAM (Compact Reasoning Associative Memory) & Energy Transformer (Dense Associative Memory) LLM in PyTorch"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "torch>=2.5.1,<2.7.0",
+    "numpy>=1.26.0",
+    "matplotlib>=3.8.0",
+    "tqdm>=4.66.0",
+    "jupyterlab>=4.2.0",
+    "ipykernel>=6.29.0",
+    "tokenizers>=0.20.0",
+    "datasets>=3.0.0",
+]
+
+[project.optional-dependencies]
+graft = [
+    "transformers>=4.46.0",
+    "accelerate>=1.0.0",
+    "peft>=0.13.0",
+    "pypdf>=5.0.0",
+    "mcp>=1.2.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cram_llm"]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu124" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true

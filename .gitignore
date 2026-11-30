@@ -1,0 +1,24 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+dist/
+build/
+
+# Mounted Google Drive books, local model weights, checkpoints, shards & runtime caches
+books/
+models/
+checkpoints/
+checkpoints_*/
+data/
+*.pt
+*.bin
+*.gguf
+*.safetensors
+cram_llm_src.zip
+
+# Standalone Chrome extension repo (https://github.com/recklessmeanderer/cram-browser-agent)
+extension/

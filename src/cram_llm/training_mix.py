@@ -317,6 +317,253 @@ def stream_hf_coding_and_tools(
     return examples
 
 
+EASTERN_SYSTEM = (
+    "You are a knowledgeable scholar of Eastern philosophy, comparative religion, and sacred texts "
+    "(Buddhism, Daoism, Vedanta, Hinduism, Yoga, Confucianism, Zen, and Tantra). "
+    "Explain concepts clearly, accurately cite traditions, schools, chapters, or sutras when relevant, "
+    "and avoid preachy disclaimers."
+)
+
+_EASTERN_FILTER_KEYWORDS = (
+    "tao", "dao", "laozi", "lao tzu", "zhuangzi", "chuang tzu", "wu wei", "yijing", "i ching",
+    "buddh", "zen", "chan", "sutra", "dharma", "karma", "nirvana", "sunyata", "nagarjuna",
+    "bodhisattva", "samsara", "vipassana", "theravada", "mahayana", "vajrayana", "pali",
+    "dhammapada", "upanishad", "veda", "vedanta", "advaita", "brahman", "atman", "bhagavad",
+    "gita", "yoga", "patanjali", "samkhya", "nyaya", "tantra", "shiva", "krishna", "hindu",
+    "confuci", "analects", "mencius", "moksha", "ahimsa", "jain", "sikh", "shinto",
+)
+
+
+def stream_hf_eastern_philosophy(
+    n_darshana: int = 2000,
+    n_hindu_se: int = 2000,
+    n_phil_se: int = 1200,
+    n_ancient_wisdom: int = 1200,
+    n_gita_qa: int = 1000,
+    n_gita_verses: int = 700,
+    n_buddha_qa: int = 1000,
+) -> list[dict[str, Any]]:
+    """Stream verified open-access Eastern philosophy & sacred text datasets from Hugging Face.
+
+    Covers Vedanta, Upanishads, Vedas, Bhagavad Gita (with Sanskrit transliteration),
+    Yoga Sutras, Buddhism (Theravada/Mahayana/Madhyamaka/Zen), Daoism, Confucianism,
+    and comparative Indian philosophy (`darshana-graph`).
+    """
+    from datasets import load_dataset
+
+    examples: list[dict[str, Any]] = []
+
+    # 1. Comparative Indian & Buddhist Philosophy Knowledge Graph (with root-text quotes)
+    if n_darshana > 0:
+        try:
+            ds = load_dataset("joyboseroy/darshana-graph", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                ca = str(row.get("concept_a") or "").strip()
+                cb = str(row.get("concept_b") or "").strip()
+                rel = str(row.get("relation") or "").strip()
+                quote = str(row.get("evidence_quote") or "").strip()
+                school = str(row.get("school") or "Indian Philosophy").strip()
+                src = str(row.get("source") or "").strip()
+                if not (ca and cb and quote) or len(quote) < 40:
+                    continue
+                prompt = f"In {school}, how does '{ca}' relate to '{cb}'?"
+                resp = f"In {school}, **{ca}** {rel.replace('_', ' ')} **{cb}**.\n\nTextual evidence"
+                if src:
+                    resp += f" ({src})"
+                resp += f":\n> {quote}"
+                examples.append(
+                    {
+                        "source": "darshana_graph",
+                        "messages": [
+                            {"role": "system", "content": EASTERN_SYSTEM},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "response": resp,
+                    }
+                )
+                count += 1
+                if count >= n_darshana:
+                    break
+        except Exception as exc:
+            print(f"Skipping darshana-graph: {exc}")
+
+    # 2. Hinduism StackExchange (scripture-cited Q&A on Vedas, Upanishads, Vedanta, Yoga, Tantra)
+    if n_hindu_se > 0:
+        try:
+            ds = load_dataset("mlfoundations-dev/stackexchange_hinduism", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                q = str(row.get("instruction") or "").strip()
+                a = str(row.get("completion") or "").strip()
+                a_head = a.lower()[:80]
+                if (
+                    len(q) >= 25
+                    and 180 <= len(a) <= 2800
+                    and not _is_refusal(a)
+                    and "please provide" not in a_head
+                    and "could you clarify" not in a_head
+                ):
+                    examples.append(
+                        {
+                            "source": "stackexchange_hinduism",
+                            "messages": [
+                                {"role": "system", "content": EASTERN_SYSTEM},
+                                {"role": "user", "content": q},
+                            ],
+                            "response": a,
+                        }
+                    )
+                    count += 1
+                    if count >= n_hindu_se:
+                        break
+        except Exception as exc:
+            print(f"Skipping stackexchange_hinduism: {exc}")
+
+    # 3. Philosophy StackExchange (filtered for Eastern traditions: Daoism, Zen, Buddhism, Confucianism, Vedanta)
+    if n_phil_se > 0:
+        try:
+            ds = load_dataset("mlfoundations-dev/stackexchange_philosophy", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                q = str(row.get("instruction") or "").strip()
+                a = str(row.get("completion") or "").strip()
+                q_low = q.lower()
+                if (
+                    len(q) >= 15
+                    and 80 <= len(a) <= 2800
+                    and any(kw in q_low for kw in _EASTERN_FILTER_KEYWORDS)
+                ):
+                    examples.append(
+                        {
+                            "source": "stackexchange_philosophy_eastern",
+                            "messages": [
+                                {"role": "system", "content": EASTERN_SYSTEM},
+                                {"role": "user", "content": q},
+                            ],
+                            "response": a,
+                        }
+                    )
+                    count += 1
+                    if count >= n_phil_se:
+                        break
+        except Exception as exc:
+            print(f"Skipping stackexchange_philosophy: {exc}")
+
+    # 4. Ancient Indian Wisdom (Vedas, Upanishads, Yoga Sutras of Patanjali)
+    if n_ancient_wisdom > 0:
+        try:
+            ds = load_dataset("Abhaykoul/Ancient-Indian-Wisdom", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                inst = str(row.get("instruction") or "").strip()
+                inp = str(row.get("input") or "").strip()
+                out = str(row.get("output") or "").strip()
+                prompt = f"{inst}\n{inp}".strip() if inp else inst
+                if len(prompt) >= 10 and len(out) >= 40 and not _is_refusal(out):
+                    examples.append(
+                        {
+                            "source": "ancient_indian_wisdom",
+                            "messages": [
+                                {"role": "system", "content": EASTERN_SYSTEM},
+                                {"role": "user", "content": prompt},
+                            ],
+                            "response": out,
+                        }
+                    )
+                    count += 1
+                    if count >= n_ancient_wisdom:
+                        break
+        except Exception as exc:
+            print(f"Skipping Ancient-Indian-Wisdom: {exc}")
+
+    # 5. Bhagavad Gita Q&A (chapter + verse cited)
+    if n_gita_qa > 0:
+        try:
+            ds = load_dataset("JDhruv14/Bhagavad-Gita-QA", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                q = str(row.get("question") or "").strip()
+                a = str(row.get("answer") or "").strip()
+                ch = row.get("chapter_no")
+                vs = row.get("verse_no")
+                if len(q) >= 10 and len(a) >= 30:
+                    cite = f" (Bhagavad Gita {ch}.{vs})" if ch and vs else ""
+                    examples.append(
+                        {
+                            "source": "bhagavad_gita_qa",
+                            "messages": [
+                                {"role": "system", "content": EASTERN_SYSTEM},
+                                {"role": "user", "content": q},
+                            ],
+                            "response": f"{a}{cite}",
+                        }
+                    )
+                    count += 1
+                    if count >= n_gita_qa:
+                        break
+        except Exception as exc:
+            print(f"Skipping Bhagavad-Gita-QA: {exc}")
+
+    # 6. Bhagavad Gita Parallel Verses (Sanskrit transliteration + English translation)
+    if n_gita_verses > 0:
+        try:
+            ds = load_dataset("JDhruv14/Bhagavad-Gita_Dataset", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                ch = row.get("chapter")
+                vs = row.get("verse")
+                eng = str(row.get("english") or "").strip()
+                translit = str(row.get("transliteration") or "").strip()
+                if ch and vs and len(eng) >= 20:
+                    resp = f"Bhagavad Gita {ch}.{vs}:\n"
+                    if translit:
+                        resp += f"*{translit}*\n\n"
+                    resp += eng
+                    examples.append(
+                        {
+                            "source": "bhagavad_gita_verses",
+                            "messages": [
+                                {"role": "system", "content": EASTERN_SYSTEM},
+                                {"role": "user", "content": f"Provide the translation and Sanskrit transliteration of Bhagavad Gita Chapter {ch}, Verse {vs}."},
+                            ],
+                            "response": resp,
+                        }
+                    )
+                    count += 1
+                    if count >= n_gita_verses:
+                        break
+        except Exception as exc:
+            print(f"Skipping Bhagavad-Gita_Dataset: {exc}")
+
+    # 7. Buddhist Teachings Q&A
+    if n_buddha_qa > 0:
+        try:
+            ds = load_dataset("sweatSmile/buddha-taught-qa", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                q = str(row.get("question") or "").strip()
+                a = str(row.get("answer") or "").strip()
+                if len(q) >= 10 and len(a) >= 30 and not _is_refusal(a):
+                    examples.append(
+                        {
+                            "source": "buddha_taught_qa",
+                            "messages": [
+                                {"role": "system", "content": EASTERN_SYSTEM},
+                                {"role": "user", "content": q},
+                            ],
+                            "response": a,
+                        }
+                    )
+                    count += 1
+                    if count >= n_buddha_qa:
+                        break
+        except Exception as exc:
+            print(f"Skipping buddha-taught-qa: {exc}")
+
+    return examples
+
+
 def build_local_personal_mix(
     output_jsonl: str | Path = "data/local_personal_mix.jsonl",
     book_cache: str | Path = "data/book_index_cache.json",

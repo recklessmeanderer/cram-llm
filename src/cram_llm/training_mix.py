@@ -564,6 +564,231 @@ def stream_hf_eastern_philosophy(
     return examples
 
 
+CHEMISTRY_SYSTEM = (
+    "You are an expert organic and computational chemist fluent in SMILES, canonical SMILES, "
+    "IUPAC nomenclature, molecular properties (TPSA, XLogP, formula), and retrosynthesis. "
+    "Always output syntactically valid SMILES with balanced parentheses and properly closed ring digits."
+)
+
+
+def stream_hf_smiles_chemistry(
+    n_chebi: int = 2500,
+    n_pubchem: int = 2500,
+    n_iupac_trad: int = 2000,
+    n_retro: int = 1200,
+    n_rxn_tools: int = 800,
+) -> list[dict[str, Any]]:
+    """Stream verified Parquet-native SMILES, IUPAC, and retrosynthesis datasets from Hugging Face.
+
+    Also synthesizes valid `<tool_call>` JSON training examples for `rxn-chemistry`
+    (`retro_tree_prediction`, `retro_prediction`, `product_prediction`) using verified SMILES.
+    """
+    from datasets import load_dataset
+
+    examples: list[dict[str, Any]] = []
+    rxn_smiles_pool: list[tuple[str, str]] = []  # (name_or_desc, canonical_smiles)
+
+    # 1. ChEBI-20-MM: molecule description <-> SMILES + TPSA/XLogP
+    if n_chebi > 0:
+        try:
+            ds = load_dataset("liupf/ChEBI-20-MM", split="train", streaming=True)
+            count = 0
+            for idx, row in enumerate(ds):
+                smi = str(row.get("SMILES") or "").strip()
+                desc = str(row.get("description") or "").strip()
+                iupac = str(row.get("iupacname") or "").strip()
+                tpsa = row.get("polararea")
+                xlogp = row.get("xlogp")
+                if not (smi and desc) or len(smi) > 180 or len(desc) < 25:
+                    continue
+                if iupac and len(rxn_smiles_pool) < n_rxn_tools * 2:
+                    rxn_smiles_pool.append((iupac, smi))
+                if idx % 2 == 0:
+                    # Description -> SMILES
+                    examples.append(
+                        {
+                            "source": "chebi20_desc2smiles",
+                            "messages": [
+                                {"role": "system", "content": CHEMISTRY_SYSTEM},
+                                {"role": "user", "content": f"Give the valid SMILES string for the molecule described below:\n{desc}"},
+                            ],
+                            "response": f"`{smi}`" + (f"\nIUPAC: {iupac}" if iupac else ""),
+                        }
+                    )
+                else:
+                    # SMILES -> Description + properties
+                    props = []
+                    if iupac:
+                        props.append(f"IUPAC: {iupac}")
+                    if tpsa is not None:
+                        props.append(f"TPSA: {tpsa}")
+                    if xlogp is not None:
+                        props.append(f"XLogP: {xlogp}")
+                    prop_str = ("\n" + " | ".join(props)) if props else ""
+                    examples.append(
+                        {
+                            "source": "chebi20_smiles2desc",
+                            "messages": [
+                                {"role": "system", "content": CHEMISTRY_SYSTEM},
+                                {"role": "user", "content": f"Describe this molecule and its key properties from its SMILES: `{smi}`"},
+                            ],
+                            "response": f"{desc}{prop_str}",
+                        }
+                    )
+                count += 1
+                if count >= n_chebi:
+                    break
+        except Exception as exc:
+            print(f"Skipping ChEBI-20-MM: {exc}")
+
+    # 2. PubChem-124M: IUPAC <-> Canonical SMILES + Molecular Formula
+    if n_pubchem > 0:
+        try:
+            ds = load_dataset("hheiden/PubChem-124M-SMILES-SELFIES-InChI-IUPAC", split="train", streaming=True)
+            count = 0
+            for idx, row in enumerate(ds):
+                smi = str(row.get("SMILES_Canonical") or row.get("SMILES") or "").strip()
+                raw_smi = str(row.get("SMILES") or "").strip()
+                iupac = str(row.get("iupac") or "").strip()
+                formula = str(row.get("formula") or "").strip()
+                if not (smi and iupac) or len(smi) > 140 or len(iupac) > 180:
+                    continue
+                mod = idx % 3
+                if mod == 0:
+                    examples.append(
+                        {
+                            "source": "pubchem_iupac2smiles",
+                            "messages": [
+                                {"role": "system", "content": CHEMISTRY_SYSTEM},
+                                {"role": "user", "content": f"Convert this IUPAC name to a canonical SMILES string: {iupac}"},
+                            ],
+                            "response": f"`{smi}`" + (f" (Formula: {formula})" if formula else ""),
+                        }
+                    )
+                elif mod == 1:
+                    examples.append(
+                        {
+                            "source": "pubchem_smiles2iupac",
+                            "messages": [
+                                {"role": "system", "content": CHEMISTRY_SYSTEM},
+                                {"role": "user", "content": f"Give the IUPAC name and molecular formula for SMILES `{smi}`."},
+                            ],
+                            "response": f"IUPAC: {iupac}" + (f"\nFormula: {formula}" if formula else ""),
+                        }
+                    )
+                else:
+                    if raw_smi and raw_smi != smi:
+                        examples.append(
+                            {
+                                "source": "pubchem_canonicalize",
+                                "messages": [
+                                    {"role": "system", "content": CHEMISTRY_SYSTEM},
+                                    {"role": "user", "content": f"Canonicalize this SMILES string: `{raw_smi}`"},
+                                ],
+                                "response": f"`{smi}`",
+                            }
+                        )
+                    else:
+                        continue
+                count += 1
+                if count >= n_pubchem:
+                    break
+        except Exception as exc:
+            print(f"Skipping PubChem-124M: {exc}")
+
+    # 3. ChemNLP IUPAC/Traditional Names <-> SMILES
+    if n_iupac_trad > 0:
+        try:
+            ds = load_dataset("kjappelbaum/chemnlp_iupac_smiles", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                smi = str(row.get("SMILES") or "").strip()
+                name = str(row.get("Traditional") or row.get("Preferred") or row.get("Systematic") or "").strip()
+                if not (smi and name) or len(smi) > 150 or len(name) > 180:
+                    continue
+                if len(rxn_smiles_pool) < n_rxn_tools * 2:
+                    rxn_smiles_pool.append((name, smi))
+                examples.append(
+                    {
+                        "source": "chemnlp_name2smiles",
+                        "messages": [
+                            {"role": "system", "content": CHEMISTRY_SYSTEM},
+                            {"role": "user", "content": f"What is the valid SMILES string for {name}?"},
+                        ],
+                        "response": f"`{smi}`",
+                    }
+                )
+                count += 1
+                if count >= n_iupac_trad:
+                    break
+        except Exception as exc:
+            print(f"Skipping chemnlp_iupac_smiles: {exc}")
+
+    # 4. Retrosynthesis (product SMILES -> reactant SMILES)
+    retro_pairs: list[tuple[str, str]] = []
+    if n_retro > 0:
+        try:
+            ds = load_dataset("OsBaran/Retrosynthesis_Dataset", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                prod = str(row.get("input_polymer") or "").strip()
+                reac = str(row.get("target_reactants") or "").strip()
+                rtype = str(row.get("reaction_type") or "").strip()
+                if not (prod and reac) or len(prod) > 200 or len(reac) > 240:
+                    continue
+                if len(retro_pairs) < n_rxn_tools:
+                    retro_pairs.append((reac, prod))
+                examples.append(
+                    {
+                        "source": "retrosynthesis_smiles",
+                        "messages": [
+                            {"role": "system", "content": CHEMISTRY_SYSTEM},
+                            {"role": "user", "content": f"Propose retrosynthetic reactant SMILES for target product `{prod}`."},
+                        ],
+                        "response": f"Reactants: `{reac}`" + (f"\nReaction class: {rtype}" if rtype else ""),
+                    }
+                )
+                count += 1
+                if count >= n_retro:
+                    break
+        except Exception as exc:
+            print(f"Skipping Retrosynthesis_Dataset: {exc}")
+
+    # 5. Synthetic valid `<tool_call>` examples for `rxn-chemistry` MCP tools
+    if n_rxn_tools > 0 and rxn_smiles_pool:
+        rng = random.Random(42)
+        rng.shuffle(rxn_smiles_pool)
+        tool_sys = (
+            CHEMISTRY_SYSTEM
+            + "\nWhen asked to run a reaction or retrosynthesis prediction, emit a single valid "
+            "<tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call> using canonical SMILES."
+        )
+        for i in range(min(n_rxn_tools, len(rxn_smiles_pool))):
+            name, smi = rxn_smiles_pool[i]
+            if i % 3 == 0:
+                call = {"name": "retro_tree_prediction", "arguments": {"product": smi, "max_depth": 3, "beam_width": 5}}
+                prompt = f"Run a multi-step retrosynthesis tree search for {name}."
+            elif i % 3 == 1:
+                call = {"name": "retro_prediction", "arguments": {"product": smi, "topn": 5}}
+                prompt = f"Predict single-step retrosynthetic precursors for {name} (`{smi}`)."
+            else:
+                reac = retro_pairs[i % len(retro_pairs)][0] if retro_pairs else f"{smi}.O"
+                call = {"name": "product_prediction", "arguments": {"reactants": reac, "topn": 5}}
+                prompt = f"Predict the forward reaction product for reactants `{reac}`."
+            examples.append(
+                {
+                    "source": "rxn_chemistry_tool_call",
+                    "messages": [
+                        {"role": "system", "content": tool_sys},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "response": f"<tool_call>\n{json.dumps(call)}\n</tool_call>",
+                }
+            )
+
+    return examples
+
+
 def build_local_personal_mix(
     output_jsonl: str | Path = "data/local_personal_mix.jsonl",
     book_cache: str | Path = "data/book_index_cache.json",

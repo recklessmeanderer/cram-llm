@@ -1,0 +1,378 @@
+"""Unified Multi-Source Training Data Pipeline (Phase 6B).
+
+Harvests & normalizes ALL 5 training channels into a unified chat-SFT format
+(`{"messages": [{"role": ..., "content": ...}, ...], "response": "..."}`):
+1. Local 221-book cache (`data/book_index_cache.json`) -> grounded citation & domain chunks
+2. Local saved web pages (`data/saved_pages/`) -> browser-captured reference pairs
+3. Local Python codebases (`--code-dirs`) -> AST-extracted docstring-to-implementation pairs (secret-scrubbed)
+4. Verified `data/online_replay.jsonl` -> refusal-filtered real-time turns
+5. Public HF streams (for Colab A100):
+   - `ise-uiuc/Magicoder-Evol-Instruct-110K` (advanced coding & bugfixes)
+   - `NousResearch/hermes-function-calling-v1` (strict `<tool_call>` JSON function calling)
+   - `HuggingFaceTB/smoltalk` (`everyday-conversations` chat fluency)
+
+Usage (local personal export):
+    uv run python -m cram_llm.training_mix \
+        --book-cache data/book_index_cache.json \
+        --replay-path data/online_replay.jsonl \
+        --code-dirs src \
+        --output data/local_personal_mix.jsonl
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import random
+import re
+from pathlib import Path
+from typing import Any
+
+STYLE_SYSTEM = (
+    "Be direct, technical, and concise. Return clean code or factual answers "
+    "without preambles, lecturing, or unnecessary disclaimers."
+)
+
+_REFUSAL_MARKERS = (
+    "i'm sorry, but i cannot",
+    "sorry, but i'm not able",
+    "i'm unable to provide",
+    "i cannot assist with that",
+    "i'm sorry, i cannot",
+    "as an ai language model",
+)
+
+_SECRET_RE = re.compile(
+    r"(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{30,}|-----BEGIN [A-Z ]+PRIVATE KEY-----)"
+)
+
+
+def _contains_secret(text: str) -> bool:
+    return bool(_SECRET_RE.search(text))
+
+
+def _is_refusal(text: str) -> bool:
+    low = text.lower()
+    return any(m in low for m in _REFUSAL_MARKERS)
+
+
+def extract_book_cache_examples(
+    cache_path: str | Path,
+    max_samples: int = 2500,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Sample diverse chunks across all indexed books to build grounded reading & citation SFT pairs."""
+    path = Path(cache_path)
+    if not path.exists():
+        return []
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    chunks = payload.get("chunks", [])
+    if not chunks:
+        return []
+
+    rng = random.Random(seed)
+    # Stratified sample across books so every book is represented rather than 1 giant PDF dominating
+    by_source: dict[str, list[dict[str, Any]]] = {}
+    for ch in chunks:
+        txt = str(ch.get("text", "")).strip()
+        if len(txt) >= 120 and not _contains_secret(txt):
+            by_source.setdefault(str(ch.get("source", "book")), []).append(ch)
+
+    per_book_cap = max(3, max_samples // max(len(by_source), 1))
+    sampled: list[dict[str, Any]] = []
+    for src, items in by_source.items():
+        k = min(len(items), per_book_cap)
+        sampled.extend(rng.sample(items, k))
+
+    rng.shuffle(sampled)
+    sampled = sampled[:max_samples]
+
+    examples: list[dict[str, Any]] = []
+    for ch in sampled:
+        src = str(ch["source"])
+        loc = str(ch.get("location", "full"))
+        txt = str(ch["text"]).strip()
+        # Split into prompt context + grounded continuation/recall so the model learns domain terminology + citations
+        words = txt.split()
+        if len(words) < 30:
+            continue
+        split_at = len(words) // 2
+        lead = " ".join(words[:split_at])
+        rest = " ".join(words[split_at:])
+        examples.append(
+            {
+                "source": "books",
+                "messages": [
+                    {"role": "system", "content": STYLE_SYSTEM},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Reference excerpt from [{src} | {loc}]:\n\"{lead}...\"\n\n"
+                            f"Continue and cite the key technical details from [{src} | {loc}]."
+                        ),
+                    },
+                ],
+                "response": f"[{src} | {loc}] {rest}",
+            }
+        )
+    return examples
+
+
+def extract_saved_pages_examples(saved_pages_dir: str | Path) -> list[dict[str, Any]]:
+    """Convert browser-saved pages (`data/saved_pages/*.md`) into reference SFT pairs."""
+    root = Path(saved_pages_dir)
+    if not root.exists():
+        return []
+    examples: list[dict[str, Any]] = []
+    for md in sorted(root.glob("*.md")):
+        txt = md.read_text(encoding="utf-8", errors="replace").strip()
+        if len(txt) < 120 or _contains_secret(txt):
+            continue
+        title = md.stem.replace("_", " ")
+        examples.append(
+            {
+                "source": "saved_pages",
+                "messages": [
+                    {"role": "system", "content": STYLE_SYSTEM},
+                    {"role": "user", "content": f"Summarize the saved reference notes on: {title}"},
+                ],
+                "response": txt[:1200],
+            }
+        )
+    return examples
+
+
+def extract_local_code_examples(
+    code_dirs: list[str | Path],
+    max_samples: int = 800,
+) -> list[dict[str, Any]]:
+    """AST-parse local Python files to extract clean (docstring spec -> verified implementation) pairs."""
+    examples: list[dict[str, Any]] = []
+    for d in code_dirs:
+        root = Path(d)
+        if not root.exists():
+            continue
+        for py_file in sorted(root.rglob("*.py")):
+            if any(part in (".venv", "__pycache__", "build", "dist") for part in py_file.parts):
+                continue
+            try:
+                src = py_file.read_text(encoding="utf-8", errors="replace")
+                if _contains_secret(src):
+                    continue
+                tree = ast.parse(src)
+            except Exception:
+                continue
+
+            lines = src.splitlines()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    doc = ast.get_docstring(node)
+                    if not doc or len(doc.strip()) < 20:
+                        continue
+                    if not hasattr(node, "lineno") or not hasattr(node, "end_lineno") or node.end_lineno is None:
+                        continue
+                    snippet = "\n".join(lines[node.lineno - 1 : node.end_lineno]).strip()
+                    if len(snippet) < 40 or len(snippet) > 2200:
+                        continue
+                    kind = "class" if isinstance(node, ast.ClassDef) else "function"
+                    examples.append(
+                        {
+                            "source": "local_code",
+                            "messages": [
+                                {"role": "system", "content": STYLE_SYSTEM},
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"[implement_code] Write Python {kind} `{node.name}` "
+                                        f"(module `{py_file.name}`) matching this specification:\n{doc.strip()}"
+                                    ),
+                                },
+                            ],
+                            "response": snippet,
+                        }
+                    )
+                    if len(examples) >= max_samples:
+                        return examples
+    return examples
+
+
+def extract_online_replay_examples(replay_path: str | Path) -> list[dict[str, Any]]:
+    """Load clean, non-refusal turns from `data/online_replay.jsonl`."""
+    path = Path(replay_path)
+    if not path.exists():
+        return []
+    examples: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        p = str(rec.get("prompt", "")).strip()
+        r = str(rec.get("response", "")).strip()
+        if not p or len(r) < 12 or _is_refusal(r) or _contains_secret(p + r):
+            continue
+        examples.append(
+            {
+                "source": "online_replay",
+                "messages": [
+                    {"role": "system", "content": STYLE_SYSTEM},
+                    {"role": "user", "content": p},
+                ],
+                "response": r,
+            }
+        )
+    return examples
+
+
+def stream_hf_coding_and_tools(
+    n_magicoder: int = 4000,
+    n_tools: int = 3000,
+    n_smoltalk: int = 1500,
+) -> list[dict[str, Any]]:
+    """Stream Magicoder (coding), Hermes Function Calling (MCP/Act tools), and SmolTalk (chat)."""
+    from datasets import load_dataset
+
+    examples: list[dict[str, Any]] = []
+
+    # 1. Magicoder-Evol-Instruct-110K
+    if n_magicoder > 0:
+        ds_code = load_dataset("ise-uiuc/Magicoder-Evol-Instruct-110K", split="train", streaming=True)
+        count = 0
+        for row in ds_code:
+            inst = str(row.get("instruction", "")).strip()
+            resp = str(row.get("response", "")).strip()
+            if inst and resp and len(resp) <= 2800:
+                examples.append(
+                    {
+                        "source": "magicoder",
+                        "messages": [
+                            {"role": "system", "content": STYLE_SYSTEM},
+                            {"role": "user", "content": f"[implement_code] {inst}"},
+                        ],
+                        "response": resp,
+                    }
+                )
+                count += 1
+            if count >= n_magicoder:
+                break
+
+    # 2. Hermes Function Calling v1 (strict <tool_call> JSON tool use)
+    if n_tools > 0:
+        try:
+            ds_tools = load_dataset(
+                "NousResearch/hermes-function-calling-v1", "func_calling_singleturn", split="train", streaming=True
+            )
+        except Exception:
+            ds_tools = load_dataset("NousResearch/hermes-function-calling-v1", split="train", streaming=True)
+        count = 0
+        for row in ds_tools:
+            convo = row.get("conversations") or row.get("messages") or []
+            norm_msgs: list[dict[str, str]] = []
+            for turn in convo:
+                raw_role = str(turn.get("from") or turn.get("role") or "").lower()
+                val = str(turn.get("value") or turn.get("content") or "").strip()
+                if not val:
+                    continue
+                if raw_role in ("system",):
+                    norm_msgs.append({"role": "system", "content": val})
+                elif raw_role in ("human", "user"):
+                    norm_msgs.append({"role": "user", "content": val})
+                elif raw_role in ("gpt", "assistant"):
+                    norm_msgs.append({"role": "assistant", "content": val})
+            if len(norm_msgs) >= 2 and norm_msgs[-1]["role"] == "assistant":
+                examples.append(
+                    {
+                        "source": "hermes_tools",
+                        "messages": norm_msgs[:-1],
+                        "response": norm_msgs[-1]["content"],
+                    }
+                )
+                count += 1
+            if count >= n_tools:
+                break
+
+    # 3. SmolTalk everyday-conversations
+    if n_smoltalk > 0:
+        ds_chat = load_dataset(
+            "HuggingFaceTB/smoltalk", "everyday-conversations", split="train", streaming=True
+        )
+        count = 0
+        for row in ds_chat:
+            msgs = row.get("messages", [])
+            if len(msgs) >= 2 and msgs[-1].get("role") == "assistant":
+                examples.append(
+                    {
+                        "source": "smoltalk",
+                        "messages": [{"role": "system", "content": STYLE_SYSTEM}] + msgs[:-1],
+                        "response": str(msgs[-1]["content"]).strip(),
+                    }
+                )
+                count += 1
+            if count >= n_smoltalk:
+                break
+
+    return examples
+
+
+def build_local_personal_mix(
+    output_jsonl: str | Path = "data/local_personal_mix.jsonl",
+    book_cache: str | Path = "data/book_index_cache.json",
+    saved_pages_dir: str | Path = "data/saved_pages",
+    replay_path: str | Path = "data/online_replay.jsonl",
+    code_dirs: list[str | Path] | None = None,
+    max_book_samples: int = 2500,
+    max_code_samples: int = 800,
+) -> dict[str, int]:
+    """Export all local personal data sources (books, code, saved pages, replay) to one JSONL."""
+    books = extract_book_cache_examples(book_cache, max_samples=max_book_samples)
+    pages = extract_saved_pages_examples(saved_pages_dir)
+    code = extract_local_code_examples(code_dirs or ["src"], max_samples=max_code_samples)
+    replay = extract_online_replay_examples(replay_path)
+
+    # Upweight verified replay turns 3x so recent corrections stick
+    combined = books + pages + code + (replay * 3)
+    random.Random(42).shuffle(combined)
+
+    out_path = Path(output_jsonl)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as fh:
+        for item in combined:
+            fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    stats = {
+        "books": len(books),
+        "saved_pages": len(pages),
+        "local_code": len(code),
+        "online_replay": len(replay),
+        "total_written": len(combined),
+    }
+    print(f"Exported local personal training mix -> {out_path}: {stats}")
+    return stats
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build local personal training mix JSONL for CRAM-LLM")
+    parser.add_argument("--book-cache", default="data/book_index_cache.json")
+    parser.add_argument("--saved-pages", default="data/saved_pages")
+    parser.add_argument("--replay-path", default="data/online_replay.jsonl")
+    parser.add_argument("--code-dirs", nargs="*", default=["src"])
+    parser.add_argument("--max-books", type=int, default=2500)
+    parser.add_argument("--max-code", type=int, default=800)
+    parser.add_argument("--output", default="data/local_personal_mix.jsonl")
+    args = parser.parse_args()
+    build_local_personal_mix(
+        output_jsonl=args.output,
+        book_cache=args.book_cache,
+        saved_pages_dir=args.saved_pages,
+        replay_path=args.replay_path,
+        code_dirs=args.code_dirs,
+        max_book_samples=args.max_books,
+        max_code_samples=args.max_code,
+    )
+
+
+if __name__ == "__main__":
+    main()

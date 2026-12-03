@@ -27,6 +27,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -111,6 +112,56 @@ class _TokenStatsStreamer:
             self.decode_s = max(now - self.t_first_tok, 1e-6)
 
 
+_DOMAIN_TOOL_HINTS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (
+        ("retro", "retrosynth", "synthesis", "synthesize", "smiles", "molecule", "chemical", "chemistry", "reaction", "product", "reactant", "compound", "caffeine", "aspirin", "drug"),
+        ("retro_tree_prediction", "retro_prediction", "product_prediction"),
+    ),
+    (
+        ("memory", "remember", "recall", "second brain", "knowledge graph", "ingest", "note"),
+        ("recall_memory", "record_memory", "query_second_brain", "ingest_second_brain_document", "explore_knowledge_graph"),
+    ),
+    (
+        ("docs", "documentation", "library", "package", "api"),
+        ("resolve-library-id", "query-docs", "get-library-docs"),
+    ),
+]
+
+
+def _select_relevant_tools(
+    query: str,
+    tools: list[dict[str, Any]],
+    max_tools: int = 4,
+) -> list[dict[str, Any]]:
+    """Select only the top-K relevant MCP tools for a query so 1.5B prompts never truncate."""
+    if len(tools) <= max_tools:
+        return tools
+    q_low = query.lower()
+    q_words = set(re.findall(r"[a-z0-9_]+", q_low))
+
+    # Boosted tool names from domain hints
+    boosted: set[str] = set()
+    for triggers, tool_names in _DOMAIN_TOOL_HINTS:
+        if any(t in q_low for t in triggers):
+            boosted.update(tool_names)
+
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, t in enumerate(tools):
+        fn = t.get("function", {})
+        name = str(fn.get("name", ""))
+        desc = str(fn.get("description", ""))
+        haystack = set(re.findall(r"[a-z0-9_]+", f"{name} {desc}".lower()))
+        score = float(len(q_words & haystack))
+        if name in boosted:
+            score += 20.0
+        if name.lower() in q_low:
+            score += 30.0
+        scored.append((score, -idx, t))
+
+    scored.sort(reverse=True)
+    return [t for _, _, t in scored[:max_tools]]
+
+
 @torch.no_grad()
 def run_grafted_completion(
     model: CRAMGraftedModel,
@@ -172,11 +223,12 @@ def run_grafted_completion(
                 msgs.insert(0, {"role": "system", "content": sys_note})
         else:
             hits = library.search(rag_query, top_k=top_k_books)
-            if hits:
+            # When MCP tools are active, keep RAG compact so tool schemas & system prompt never truncate
+            if hits and not (mcp_bridge is not None and any(k in q_low for k in ("retro", "retrosynth", "predict", "tool", "smiles", "reaction"))):
                 if verbose_tools:
                     sources_str = ", ".join(f"{h.source} ({h.location})" for h in hits)
                     _log("BOOKS", f"Retrieved {len(hits)} chunks: {sources_str}")
-                ref_block = "\n".join(f"[{h.source} | {h.location}] {h.text}" for h in hits)
+                ref_block = "\n".join(f"[{h.source} | {h.location}] {h.text[:450]}" for h in hits)
                 sys_note = (
                     "Reference excerpts from the user's local library (cite [source | location] when relevant):\n"
                     + ref_block
@@ -186,11 +238,14 @@ def run_grafted_completion(
                 else:
                     msgs.insert(0, {"role": "system", "content": sys_note})
             elif verbose_tools:
-                _log("BOOKS", "No matching book chunks for query")
+                _log("BOOKS", "Skipped/no matching book chunks for query")
 
     active_tools = tools
     if active_tools is None and mcp_bridge is not None and mcp_bridge.openai_tools:
-        active_tools = mcp_bridge.openai_tools
+        active_tools = _select_relevant_tools(rag_query or last_user, mcp_bridge.openai_tools, max_tools=4)
+        if verbose_tools:
+            sel_names = [t["function"]["name"] for t in active_tools]
+            _log("TOOLS", f"Routed {len(active_tools)}/{len(mcp_bridge.openai_tools)} MCP tools: {sel_names}")
 
     device = next(model.base_model.parameters()).device
     total_prompt_toks = 0
@@ -207,8 +262,8 @@ def run_grafted_completion(
             prompt_str = tokenizer.apply_chat_template(msgs, **template_kwargs)
 
         inputs = tokenizer(prompt_str, return_tensors="pt")
-        # Cap prompt tokens so 6 GB VRAM never OOMs on long multi-turn + book prompts
-        max_prompt_toks = 1280
+        # Cap prompt tokens so 6 GB VRAM never OOMs (2048 is safe with logits_to_keep=1)
+        max_prompt_toks = 2048
         if inputs["input_ids"].shape[1] > max_prompt_toks:
             inputs = {k: v[:, -max_prompt_toks:] for k, v in inputs.items()}
         inputs = {k: v.to(device) for k, v in inputs.items()}

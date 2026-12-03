@@ -80,6 +80,8 @@ def _extract_call_obj(obj: Any) -> dict[str, Any] | None:
 
 
 def _parse_dict_blob(blob: str) -> Any:
+    # Strip stray bare token right after '{' (e.g. '{lng "name": ...}')
+    blob = re.sub(r"^\{\s*[A-Za-z_]+\s+(?=[\"'])", "{", blob.strip())
     try:
         return json.loads(blob)
     except json.JSONDecodeError:

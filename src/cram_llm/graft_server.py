@@ -250,6 +250,22 @@ def run_grafted_completion(
     device = next(model.base_model.parameters()).device
     total_prompt_toks = 0
     total_comp_toks = 0
+    executed_tool_outputs: list[tuple[str, str]] = []
+
+    def _attach_tool_outputs(reply_text: str) -> str:
+        if not executed_tool_outputs:
+            return reply_text
+        sections = [reply_text.rstrip()]
+        for t_name, full_res in executed_tool_outputs:
+            pretty = full_res
+            try:
+                pretty = json.dumps(json.loads(full_res), indent=2, ensure_ascii=False)
+            except (json.JSONDecodeError, TypeError):
+                pass
+            if len(pretty) > 12000:
+                pretty = pretty[:12000] + "\n... [truncated]"
+            sections.append(f"\n---\n**MCP Tool Output (`{t_name}`):**\n```json\n{pretty}\n```")
+        return "\n".join(sections)
 
     def _format_compact_tools_block(tools_list: list[dict[str, Any]]) -> str:
         lines = [
@@ -377,18 +393,19 @@ def run_grafted_completion(
                 if verbose_tools:
                     res_prev = result_str.replace("\n", " ")[:140]
                     _log("MCP<-", f"{t_name} returned {len(result_str)} chars in {mcp_dt:.2f}s: {res_prev!r}")
-                # Bound tool result size so we never overflow local VRAM
-                if len(result_str) > 3000:
-                    result_str = result_str[:3000] + "\n...[truncated]"
-                msgs.append({"role": "tool", "name": t_name, "content": result_str})
+                executed_tool_outputs.append((t_name, result_str))
+                # Bound tool result size fed to the 1.5B model so we never overflow local VRAM
+                model_res = result_str[:3000] + "\n...[truncated]" if len(result_str) > 3000 else result_str
+                msgs.append({"role": "tool", "name": t_name, "content": model_res})
             continue
 
+        final_reply = _attach_tool_outputs(clean_text or raw_text)
         if verbose_tools:
-            resp_prev = (clean_text or raw_text).replace("\n", " ")[:140]
+            resp_prev = final_reply.replace("\n", " ")[:140]
             _log("RESP", f"done ({total_comp_toks} tok): {resp_prev!r}")
-        return (clean_text or raw_text), [], total_prompt_toks, total_comp_toks
+        return final_reply, [], total_prompt_toks, total_comp_toks
 
-    return (clean_text or raw_text), [], total_prompt_toks, total_comp_toks
+    return _attach_tool_outputs(clean_text or raw_text), [], total_prompt_toks, total_comp_toks
 
 
 def main() -> None:

@@ -276,11 +276,12 @@ def run_grafted_completion(
             "logits_to_keep": 1,  # Only materialize last-token logits (saves ~1.2 GB VRAM!)
             "pad_token_id": tokenizer.pad_token_id or tokenizer.eos_token_id,
         }
-        if temperature <= 0.0:
+        effective_temp = min(temperature, 0.15) if (active_tools and _round == 0) else temperature
+        if effective_temp <= 0.0:
             gen_kwargs["do_sample"] = False
         else:
             gen_kwargs["do_sample"] = True
-            gen_kwargs["temperature"] = temperature
+            gen_kwargs["temperature"] = effective_temp
             gen_kwargs["top_p"] = 0.9
 
         streamer = _TokenStatsStreamer(prompt_len=prompt_len, verbose=verbose_tools, log_every=32)

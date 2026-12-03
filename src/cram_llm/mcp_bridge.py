@@ -9,6 +9,7 @@ so your CRAM-grafted Qwen2.5-Coder can directly call:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import re
@@ -78,38 +79,76 @@ def _extract_call_obj(obj: Any) -> dict[str, Any] | None:
     }
 
 
+def _parse_dict_blob(blob: str) -> Any:
+    try:
+        return json.loads(blob)
+    except json.JSONDecodeError:
+        try:
+            return ast.literal_eval(blob)
+        except (ValueError, SyntaxError):
+            return None
+
+
+def _compact_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Trim overly verbose MCP parameter descriptions so small models stay crisp."""
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    out = dict(schema)
+    props = out.get("properties")
+    if isinstance(props, dict):
+        compact_props: dict[str, Any] = {}
+        for k, v in props.items():
+            if isinstance(v, dict):
+                cv = {pk: pv for pk, pv in v.items() if pk in ("type", "description", "default", "enum")}
+                if "description" in cv and isinstance(cv["description"], str):
+                    cv["description"] = cv["description"].strip()[:90]
+                compact_props[k] = cv
+            else:
+                compact_props[k] = v
+        out["properties"] = compact_props
+    return out
+
+
 def parse_qwen_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
-    """Extract Qwen2.5 `<tool_call>{...}</tool_call>` or bare JSON tool calls into OpenAI format.
+    """Extract Qwen2.5 `<tool_call>{...}</tool_call>`, bare JSON, or Python-dict tool calls into OpenAI format.
 
     Returns:
         (clean_text_without_tool_blocks, list_of_openai_tool_call_dicts)
     """
     tool_calls: list[dict[str, Any]] = []
     for match in _TOOL_CALL_RE.finditer(text):
-        blob = match.group(1)
-        try:
-            call = _extract_call_obj(json.loads(blob))
-            if call is not None:
-                tool_calls.append(call)
-        except json.JSONDecodeError:
-            continue
+        call = _extract_call_obj(_parse_dict_blob(match.group(1)))
+        if call is not None:
+            tool_calls.append(call)
 
     clean = _TOOL_CALL_RE.sub("", text).strip()
 
-    # Fallback: strip optional ```json fences and parse bare JSON tool-call objects
+    # Fallback: strip optional ```json fences or scan inline {...} dict objects (JSON or single-quoted Python dict)
     if not tool_calls:
         candidate = clean
         if candidate.startswith("```"):
             candidate = re.sub(r"^```(?:json)?\s*", "", candidate)
             candidate = re.sub(r"\s*```$", "", candidate).strip()
-        if candidate.startswith("{") and candidate.endswith("}"):
-            try:
-                call = _extract_call_obj(json.loads(candidate))
-                if call is not None:
-                    tool_calls.append(call)
-                    clean = ""
-            except json.JSONDecodeError:
-                pass
+        call = _extract_call_obj(_parse_dict_blob(candidate))
+        if call is not None:
+            tool_calls.append(call)
+            clean = ""
+        else:
+            # Scan balanced top-level {...} blocks for tool-call dicts
+            depth = 0
+            start = -1
+            for i, ch in enumerate(candidate):
+                if ch == "{":
+                    if depth == 0:
+                        start = i
+                    depth += 1
+                elif ch == "}" and depth > 0:
+                    depth -= 1
+                    if depth == 0 and start >= 0:
+                        call = _extract_call_obj(_parse_dict_blob(candidate[start : i + 1]))
+                        if call is not None:
+                            tool_calls.append(call)
+                            break
 
     return clean, tool_calls
 
@@ -169,8 +208,8 @@ class MCPToolBridge:
                                 "type": "function",
                                 "function": {
                                     "name": t.name,
-                                    "description": (t.description or "").strip()[:240],
-                                    "parameters": (
+                                    "description": (t.description or "").strip()[:140],
+                                    "parameters": _compact_schema(
                                         getattr(t, "input_schema", None)
                                         or getattr(t, "inputSchema", None)
                                         or {"type": "object", "properties": {}}
@@ -189,8 +228,8 @@ class MCPToolBridge:
                                 "type": "function",
                                 "function": {
                                     "name": t.name,
-                                    "description": (t.description or "").strip()[:240],
-                                    "parameters": (
+                                    "description": (t.description or "").strip()[:140],
+                                    "parameters": _compact_schema(
                                         getattr(t, "input_schema", None)
                                         or getattr(t, "inputSchema", None)
                                         or {"type": "object", "properties": {}}

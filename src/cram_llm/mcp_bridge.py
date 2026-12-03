@@ -83,10 +83,20 @@ def _parse_dict_blob(blob: str) -> Any:
     try:
         return json.loads(blob)
     except json.JSONDecodeError:
-        try:
-            return ast.literal_eval(blob)
-        except (ValueError, SyntaxError):
-            return None
+        pass
+    try:
+        return ast.literal_eval(blob)
+    except (ValueError, SyntaxError):
+        pass
+    # Handle JS-like unquoted keys and mixed JSON null/true/false with single quotes
+    fixed = re.sub(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)", r'\1"\2"\3', blob)
+    fixed = re.sub(r"\bnull\b", "None", fixed)
+    fixed = re.sub(r"\btrue\b", "True", fixed)
+    fixed = re.sub(r"\bfalse\b", "False", fixed)
+    try:
+        return ast.literal_eval(fixed)
+    except (ValueError, SyntaxError):
+        return None
 
 
 def _compact_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -307,6 +317,15 @@ class MCPToolBridge:
                 args_dict = {}
         else:
             args_dict = dict(arguments)
+        # Drop explicit None/null optional args so MCP schemas use their defaults
+        args_dict = {k: v for k, v in args_dict.items() if v is not None}
+        # Trim accidental unbalanced trailing ')' when model copies "(SMILES)" from prose
+        for smi_key in ("product", "reactants"):
+            if isinstance(args_dict.get(smi_key), str):
+                s = args_dict[smi_key].strip()
+                while s.endswith(")") and s.count(")") > s.count("("):
+                    s = s[:-1]
+                args_dict[smi_key] = s
         try:
             return asyncio.run(
                 asyncio.wait_for(

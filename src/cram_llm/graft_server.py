@@ -251,15 +251,35 @@ def run_grafted_completion(
     total_prompt_toks = 0
     total_comp_toks = 0
 
+    def _format_compact_tools_block(tools_list: list[dict[str, Any]]) -> str:
+        lines = [
+            "You have access to these tools. To call a tool, respond ONLY with a valid JSON object inside <tool_call> tags:",
+            '<tool_call>\n{"name": "<tool_name>", "arguments": {<args>}}\n</tool_call>',
+            "Copy any SMILES strings or arguments verbatim from the user prompt.",
+            "Available tools:",
+        ]
+        for t in tools_list:
+            fn = t.get("function", {})
+            name = fn.get("name", "")
+            desc = str(fn.get("description", "")).strip()[:120]
+            props = (fn.get("parameters") or {}).get("properties") or {}
+            req = (fn.get("parameters") or {}).get("required") or []
+            arg_names = [f"{k}{'*' if k in req else ''}" for k in list(props.keys())[:6]]
+            lines.append(f"- {name}({', '.join(arg_names)}): {desc}")
+        return "\n".join(lines)
+
     for _round in range(max_tool_rounds + 1):
-        template_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+        round_msgs = [dict(m) for m in msgs]
         if active_tools:
-            template_kwargs["tools"] = active_tools
-        try:
-            prompt_str = tokenizer.apply_chat_template(msgs, **template_kwargs)
-        except TypeError:
-            template_kwargs.pop("tools", None)
-            prompt_str = tokenizer.apply_chat_template(msgs, **template_kwargs)
+            tool_block = _format_compact_tools_block(active_tools)
+            if round_msgs and str(round_msgs[0].get("role", "")).lower() == "system":
+                round_msgs[0]["content"] = f"{round_msgs[0]['content']}\n\n{tool_block}"
+            else:
+                round_msgs.insert(0, {"role": "system", "content": tool_block})
+
+        prompt_str = tokenizer.apply_chat_template(
+            round_msgs, tokenize=False, add_generation_prompt=True
+        )
 
         inputs = tokenizer(prompt_str, return_tensors="pt")
         # Cap prompt tokens so 6 GB VRAM never OOMs (2048 is safe with logits_to_keep=1)
@@ -274,6 +294,7 @@ def run_grafted_completion(
             "max_new_tokens": max_tokens,
             "use_cache": True,
             "logits_to_keep": 1,  # Only materialize last-token logits (saves ~1.2 GB VRAM!)
+            "repetition_penalty": 1.12,
             "pad_token_id": tokenizer.pad_token_id or tokenizer.eos_token_id,
         }
         effective_temp = min(temperature, 0.15) if (active_tools and _round == 0) else temperature

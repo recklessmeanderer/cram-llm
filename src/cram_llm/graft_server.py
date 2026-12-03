@@ -270,12 +270,22 @@ def run_grafted_completion(
 
     for _round in range(max_tool_rounds + 1):
         round_msgs = [dict(m) for m in msgs]
-        if active_tools:
+        allow_tool_calls = bool(active_tools) and _round == 0
+        if allow_tool_calls:
             tool_block = _format_compact_tools_block(active_tools)
             if round_msgs and str(round_msgs[0].get("role", "")).lower() == "system":
                 round_msgs[0]["content"] = f"{round_msgs[0]['content']}\n\n{tool_block}"
             else:
                 round_msgs.insert(0, {"role": "system", "content": tool_block})
+        elif active_tools and _round > 0:
+            summary_note = (
+                "The tool has already executed and returned the result above. "
+                "Present the complete tool result clearly to the user in markdown. Do NOT call any more tools."
+            )
+            if round_msgs and str(round_msgs[0].get("role", "")).lower() == "system":
+                round_msgs[0]["content"] = f"{round_msgs[0]['content']}\n\n{summary_note}"
+            else:
+                round_msgs.insert(0, {"role": "system", "content": summary_note})
 
         prompt_str = tokenizer.apply_chat_template(
             round_msgs, tokenize=False, add_generation_prompt=True
@@ -342,7 +352,7 @@ def run_grafted_completion(
                 f"CRAM gates={gates} | VRAM={_vram_mb()}",
             )
 
-        if active_tools:
+        if allow_tool_calls:
             clean_text, parsed_calls = parse_qwen_tool_calls(raw_text)
         else:
             clean_text, parsed_calls = raw_text, []

@@ -278,11 +278,15 @@ class MCPToolBridge:
                     res = await session.call_tool(tool_name, arguments=arguments)
                     return _extract_text(res)
         else:
-            async with _http_client(srv.url) as (read, write, *_):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    res = await session.call_tool(tool_name, arguments=arguments)
-                    return _extract_text(res)
+            import httpx
+
+            timeout_cfg = httpx.Timeout(srv.timeout, read=srv.timeout)
+            async with httpx.AsyncClient(timeout=timeout_cfg) as http_client:
+                async with _http_client(srv.url, http_client=http_client) as (read, write, *_):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        res = await session.call_tool(tool_name, arguments=arguments)
+                        return _extract_text(res)
 
     def discover_all(self, verbose: bool = True) -> list[dict[str, Any]]:
         """Connect to each enabled MCP server, register tools, and skip offline servers cleanly."""
@@ -335,4 +339,4 @@ class MCPToolBridge:
                 )
             )
         except Exception as exc:
-            return json.dumps({"error": f"MCP call failed ({tool_name}): {exc}"})
+            return json.dumps({"error": f"MCP call failed ({tool_name}): {type(exc).__name__}: {exc}"})

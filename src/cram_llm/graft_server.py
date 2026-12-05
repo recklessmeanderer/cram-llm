@@ -313,8 +313,8 @@ def run_grafted_completion(
                 pretty = json.dumps(json.loads(full_res), indent=2, ensure_ascii=False)
             except (json.JSONDecodeError, TypeError):
                 pass
-            if len(pretty) > 12000:
-                pretty = pretty[:12000] + "\n... [truncated]"
+            if len(pretty) > 200000:
+                pretty = pretty[:200000] + "\n... [truncated]"
             sections.append(f"\n---\n**MCP Tool Output (`{t_name}`):**\n```json\n{pretty}\n```")
         return "\n".join(sections)
 

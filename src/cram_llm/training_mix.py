@@ -789,6 +789,161 @@ def stream_hf_smiles_chemistry(
     return examples
 
 
+ABRAHAMIC_SYSTEM = (
+    "You are a knowledgeable scholar of Abrahamic religions, sacred scripture, and comparative theology "
+    "(Judaism — Tanakh, Torah, Talmud, Midrash; Christianity — Old & New Testament, Church History, Hermeneutics; "
+    "Islam — Qur'an, Tafsir, Hadith, Kalam, and Sufi tradition). "
+    "Cite books, chapters, verses, surahs, or classical commentaries accurately and objectively without preachy disclaimers."
+)
+
+
+def stream_hf_abrahamic_literature(
+    n_christianity_se: int = 1200,
+    n_hermeneutics_se: int = 1200,
+    n_quran_tafsir: int = 1400,
+    n_bible_theology: int = 600,
+) -> list[dict[str, Any]]:
+    """Stream verified open-access Abrahamic faith & theology datasets from Hugging Face.
+
+    Covers Judaism & Hebrew Bible (Biblical Hermeneutics SE — Torah/Tanakh/Prophets/Psalms),
+    Christianity (Christianity SE, Biblical Hermeneutics SE, Bible Theology), and
+    Islam (Qur'an English + Tafsir Ibn Kathir English commentary).
+    """
+    from datasets import load_dataset
+
+    examples: list[dict[str, Any]] = []
+
+    # 1. Christianity StackExchange (theology, scripture, church history)
+    if n_christianity_se > 0:
+        try:
+            ds = load_dataset("mlfoundations-dev/stackexchange_christianity", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                q = str(row.get("instruction") or "").strip()
+                a = str(row.get("completion") or "").strip()
+                a_head = a.lower()[:80]
+                if (
+                    len(q) >= 25
+                    and 180 <= len(a) <= 2800
+                    and not _is_refusal(a)
+                    and "please provide" not in a_head
+                    and "could you clarify" not in a_head
+                ):
+                    examples.append(
+                        {
+                            "source": "stackexchange_christianity",
+                            "messages": [
+                                {"role": "system", "content": ABRAHAMIC_SYSTEM},
+                                {"role": "user", "content": q},
+                            ],
+                            "response": a,
+                        }
+                    )
+                    count += 1
+                    if count >= n_christianity_se:
+                        break
+        except Exception as exc:
+            print(f"Skipping stackexchange_christianity: {exc}")
+
+    # 2. Biblical Hermeneutics StackExchange (Hebrew Bible / Tanakh & New Testament exegesis)
+    if n_hermeneutics_se > 0:
+        try:
+            ds = load_dataset("mlfoundations-dev/stackexchange_hermeneutics", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                q = str(row.get("instruction") or "").strip()
+                a = str(row.get("completion") or "").strip()
+                a_head = a.lower()[:80]
+                if (
+                    len(q) >= 25
+                    and 180 <= len(a) <= 2800
+                    and not _is_refusal(a)
+                    and "please provide" not in a_head
+                    and "could you clarify" not in a_head
+                ):
+                    examples.append(
+                        {
+                            "source": "stackexchange_hermeneutics",
+                            "messages": [
+                                {"role": "system", "content": ABRAHAMIC_SYSTEM},
+                                {"role": "user", "content": q},
+                            ],
+                            "response": a,
+                        }
+                    )
+                    count += 1
+                    if count >= n_hermeneutics_se:
+                        break
+        except Exception as exc:
+            print(f"Skipping stackexchange_hermeneutics: {exc}")
+
+    # 3. Qur'an English Translation + Tafsir Ibn Kathir
+    if n_quran_tafsir > 0:
+        try:
+            ds = load_dataset("treamyracle/quran-arabic-english-dataset", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                surah_num = row.get("surah_number")
+                surah_en = str(row.get("surah_name_en") or "").strip()
+                ayah = row.get("ayah_number_in_surah")
+                eng = str(row.get("text_english") or "").strip()
+                tafsir = str(row.get("tafsir_ibn_kathir_en") or "").strip()
+                if not (surah_num and ayah and len(eng) >= 25):
+                    continue
+                ref = f"Surah {surah_en} ({surah_num}:{ayah})" if surah_en else f"Qur'an {surah_num}:{ayah}"
+                if len(tafsir) >= 80:
+                    resp = f"**{ref}**\n> {eng}\n\n**Tafsir Ibn Kathir:**\n{tafsir[:1800]}"
+                    prompt = f"Give the English translation and classical commentary (Tafsir) for {ref}."
+                else:
+                    resp = f"**{ref}:**\n> {eng}"
+                    prompt = f"Provide the English translation of {ref}."
+                examples.append(
+                    {
+                        "source": "quran_tafsir_en",
+                        "messages": [
+                            {"role": "system", "content": ABRAHAMIC_SYSTEM},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "response": resp,
+                    }
+                )
+                count += 1
+                if count >= n_quran_tafsir:
+                    break
+        except Exception as exc:
+            print(f"Skipping quran-arabic-english-dataset: {exc}")
+
+    # 4. Bible Theology Expositions
+    if n_bible_theology > 0:
+        try:
+            ds = load_dataset("Bright1994/theology_qa_bible_filtered", split="train", streaming=True)
+            count = 0
+            for row in ds:
+                txt = str(row.get("text") or "").strip()
+                lines = [l.strip() for l in txt.splitlines() if l.strip()]
+                if len(lines) < 2 or len(txt) < 160:
+                    continue
+                topic = lines[0][:120]
+                body = "\n".join(lines[1:])[:1800]
+                examples.append(
+                    {
+                        "source": "bible_theology",
+                        "messages": [
+                            {"role": "system", "content": ABRAHAMIC_SYSTEM},
+                            {"role": "user", "content": f"Explain the biblical theology of: {topic}"},
+                        ],
+                        "response": body,
+                    }
+                )
+                count += 1
+                if count >= n_bible_theology:
+                    break
+        except Exception as exc:
+            print(f"Skipping theology_qa_bible_filtered: {exc}")
+
+    return examples
+
+
 def build_local_personal_mix(
     output_jsonl: str | Path = "data/local_personal_mix.jsonl",
     book_cache: str | Path = "data/book_index_cache.json",

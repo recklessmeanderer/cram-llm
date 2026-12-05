@@ -162,6 +162,57 @@ def _select_relevant_tools(
     return [t for _, _, t in scored[:max_tools]]
 
 
+def _digest_tool_result_for_model(tool_name: str, result_str: str) -> str:
+    """Pre-format verbose chemistry MCP JSON into a compact route digest for the 1.5B model."""
+    try:
+        data = json.loads(result_str)
+    except (json.JSONDecodeError, TypeError):
+        return result_str[:3000] + ("\n...[truncated]" if len(result_str) > 3000 else "")
+
+    if tool_name == "retro_tree_prediction" and isinstance(data, dict) and isinstance(data.get("result"), list):
+        routes = data["result"]
+        if not routes:
+            return "No retrosynthesis routes found."
+        lines = [f"Found {len(routes)} retrosynthesis routes. Top {min(3, len(routes))} routes:"]
+        for r_idx, route in enumerate(routes[:3], 1):
+            arcs = route.get("arcs") or []
+            score = route.get("score", 0.0)
+            lines.append(f"Route {r_idx} (steps={len(arcs)}, score={score:.4g}):")
+            if not arcs:
+                lines.append("  - No expansion steps found (open_nodes unchanged).")
+                continue
+            for s_idx, arc in enumerate(arcs, 1):
+                prod = arc.get("product", "")
+                reacs = arc.get("reactants") or []
+                reac_str = " + ".join(str(x) for x in reacs[:5]) + (" + ..." if len(reacs) > 5 else "")
+                conf = arc.get("confidence")
+                fl = arc.get("forward_likelihood")
+                metrics = []
+                if isinstance(conf, (int, float)):
+                    metrics.append(f"conf={conf:.3f}")
+                if isinstance(fl, (int, float)):
+                    metrics.append(f"fwd={fl:.3f}")
+                m_str = f" ({', '.join(metrics)})" if metrics else ""
+                lines.append(f"  - Step {s_idx}: {reac_str} -> {prod}{m_str}")
+        return "\n".join(lines)
+
+    if tool_name in ("retro_prediction", "product_prediction") and isinstance(data, dict):
+        preds = data.get("predictions") or data.get("result") or []
+        if isinstance(preds, list) and preds:
+            lines = [f"Top {min(5, len(preds))} {tool_name} results:"]
+            for i, p in enumerate(preds[:5], 1):
+                if isinstance(p, dict):
+                    smi = p.get("smiles") or p.get("product") or p.get("reactants") or str(p)
+                    conf = p.get("confidence")
+                    c_str = f" (conf={conf:.3f})" if isinstance(conf, (int, float)) else ""
+                    lines.append(f"{i}. {smi}{c_str}")
+                else:
+                    lines.append(f"{i}. {p}")
+            return "\n".join(lines)
+
+    return result_str[:3000] + ("\n...[truncated]" if len(result_str) > 3000 else "")
+
+
 @torch.no_grad()
 def run_grafted_completion(
     model: CRAMGraftedModel,
@@ -394,8 +445,8 @@ def run_grafted_completion(
                     res_prev = result_str.replace("\n", " ")[:140]
                     _log("MCP<-", f"{t_name} returned {len(result_str)} chars in {mcp_dt:.2f}s: {res_prev!r}")
                 executed_tool_outputs.append((t_name, result_str))
-                # Bound tool result size fed to the 1.5B model so we never overflow local VRAM
-                model_res = result_str[:3000] + "\n...[truncated]" if len(result_str) > 3000 else result_str
+                # Pre-digest verbose chemistry JSON so the 1.5B model summarizes cleanly without echoing raw SMILES arrays
+                model_res = _digest_tool_result_for_model(t_name, result_str)
                 msgs.append({"role": "tool", "name": t_name, "content": model_res})
             continue
 
